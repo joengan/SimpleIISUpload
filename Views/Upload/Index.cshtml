@@ -49,7 +49,7 @@
 
         <div class="upload-results" id="uploadResults" hidden>
             <div class="results-header">
-                <span class="info-label">資料夾處理清單</span>
+                <span class="info-label">批次處理清單</span>
                 <span class="results-summary" id="uploadResultsSummary"></span>
             </div>
             <ul class="results-list" id="uploadResultsList"></ul>
@@ -76,11 +76,11 @@
             </div>
 
             <details class="folder-thread-settings" id="folderThreadSettings">
-                <summary>資料夾多線程設定</summary>
+                <summary>批次多線程設定</summary>
                 <div class="folder-thread-settings-body">
                     <label for="folderThreadCount">同時上傳線程數</label>
                     <input type="number" id="folderThreadCount" step="1" min="1" max="@allowedMaxUploadThreads" value="@defaultMaxUploadThreads" inputmode="numeric">
-                    <p class="folder-thread-settings-hint" id="folderThreadHint">可設定 1 ~ @allowedMaxUploadThreads，預設 @defaultMaxUploadThreads。</p>
+                    <p class="folder-thread-settings-hint" id="folderThreadHint">可設定 1 ~ @allowedMaxUploadThreads，預設 @defaultMaxUploadThreads；資料夾與多檔上傳共用。</p>
                 </div>
             </details>
 

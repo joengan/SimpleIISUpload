@@ -223,7 +223,7 @@ new class {
         this.folderThreadInput.min = '1';
         this.folderThreadInput.max = `${this.allowedMaxUploadThreads}`;
         this.folderThreadInput.value = `${this.defaultMaxUploadThreads}`;
-        this.folderThreadHint.innerText = `可設定 1 ~ ${this.allowedMaxUploadThreads}，預設 ${this.defaultMaxUploadThreads}。`;
+        this.folderThreadHint.innerText = `可設定 1 ~ ${this.allowedMaxUploadThreads}，預設 ${this.defaultMaxUploadThreads}；資料夾與多檔上傳共用。`;
     }
 
     private parsePositiveInteger(value: string | undefined, fallbackValue: number) {
@@ -588,7 +588,7 @@ new class {
         this.uploadResultsList.innerHTML = "";
     }
 
-    private showFolderUploadResults(results: FolderUploadResult[]) {
+    private showBatchUploadResults(results: FolderUploadResult[]) {
         if (!results.length) {
             this.resetResults();
             return;
@@ -598,6 +598,7 @@ new class {
         const overwrittenCount = results.filter(result => result.summary.indexOf('覆蓋') >= 0).length;
         const renamedCount = results.filter(result => result.summary.indexOf('自動編號') >= 0).length;
         const skippedCount = results.filter(result => result.summary.indexOf('未上傳') >= 0).length;
+        const failedCount = results.filter(result => result.summary.indexOf('上傳失敗') >= 0).length;
         const folderCount = results.filter(result => result.itemType === 'emptyFolder').length;
         const summaryParts = [
             `新增 ${createdCount}`,
@@ -605,6 +606,10 @@ new class {
             `自動編號 ${renamedCount}`,
             `未上傳 ${skippedCount}`
         ];
+
+        if (failedCount > 0) {
+            summaryParts.push(`失敗 ${failedCount}`);
+        }
 
         if (folderCount > 0) {
             summaryParts.push(`空資料夾 ${folderCount}`);
@@ -805,6 +810,15 @@ new class {
             relativePath: item.displayPath,
             tone: 'warning',
             summary: `未上傳：${error.message || '檔案已存在'}`
+        };
+    }
+
+    private createFailedUploadResult(item: SelectedUploadItem, error: RequestError): FolderUploadResult {
+        return {
+            itemType: item.itemType,
+            relativePath: item.displayPath,
+            tone: 'error',
+            summary: `上傳失敗：${error.message || '未知錯誤'}`
         };
     }
 
@@ -1053,6 +1067,58 @@ new class {
         return folderResults.filter((result): result is FolderUploadResult => result !== null);
     }
 
+    private async uploadFileItemsInParallel(items: SelectedUploadItem[], pwd: string, mode: ConflictMode, uploadKind: UploadKind, parallelThreads: number, totalBytes: number, totalFiles: number) {
+        const fileResults: Array<FolderUploadResult | null> = new Array(items.length);
+        let nextIndex = 0;
+
+        const getNextIndex = () => {
+            while (nextIndex < items.length && items[nextIndex].isCompleted) {
+                nextIndex += 1;
+            }
+
+            if (nextIndex >= items.length) {
+                return -1;
+            }
+
+            const currentIndex = nextIndex;
+            nextIndex += 1;
+            return currentIndex;
+        };
+
+        const worker = async () => {
+            while (true) {
+                const currentIndex = getNextIndex();
+                if (currentIndex < 0) {
+                    return;
+                }
+
+                const item = items[currentIndex];
+
+                try {
+                    fileResults[currentIndex] = await this.processUploadItem(item, items, pwd, mode, uploadKind, totalBytes, currentIndex, totalFiles);
+                } catch (error) {
+                    const requestError = error as RequestError;
+
+                    if (this.isSkippableFolderConflict(requestError, mode)) {
+                        this.markItemCompleted(item);
+                        this.updateBatchProgress(items, totalBytes, item.displayPath, currentIndex + 1, totalFiles, "已略過");
+                        fileResults[currentIndex] = this.createSkippedConflictResult(item, requestError);
+                        continue;
+                    }
+
+                    item.progressBytes = item.uploadedBytes;
+                    this.updateBatchProgress(items, totalBytes, item.displayPath, currentIndex + 1, totalFiles, "處理失敗");
+                    fileResults[currentIndex] = this.createFailedUploadResult(item, requestError);
+                }
+            }
+        };
+
+        const workerCount = Math.max(1, Math.min(parallelThreads, items.length));
+        await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+        return fileResults.filter((result): result is FolderUploadResult => result !== null);
+    }
+
     private async upload() {
         if (!this.canSubmit()) {
             return;
@@ -1068,7 +1134,8 @@ new class {
         const uploadKind = this.selection.kind;
         const totalFiles = this.selection.items.length;
         const totalBytes = this.getTotalBytes(this.selection.items);
-        const parallelThreads = uploadKind === 'folder' ? this.getFolderParallelThreads() : 1;
+        const isMultiFileBatch = uploadKind === 'file' && totalFiles > 1;
+        const parallelThreads = uploadKind === 'folder' || isMultiFileBatch ? this.getFolderParallelThreads() : 1;
         let folderResults: FolderUploadResult[] = [];
         let hasValidatedSession = false;
 
@@ -1093,9 +1160,31 @@ new class {
             if (uploadKind === 'folder') {
                 this.setStatus(`準備啟動 ${parallelThreads} 條線程...`);
                 folderResults = await this.uploadFolderItemsInParallel(this.selection.items, pwd, mode, uploadKind, parallelThreads, totalBytes, totalFiles);
+            } else if (isMultiFileBatch) {
+                this.setStatus(`準備啟動 ${parallelThreads} 條線程...`);
+                folderResults = await this.uploadFileItemsInParallel(this.selection.items, pwd, mode, uploadKind, parallelThreads, totalBytes, totalFiles);
             } else {
                 const result = await this.processUploadItem(this.selection.items[0], this.selection.items, pwd, mode, uploadKind, totalBytes, 0, totalFiles);
-                folderResults = result ? [result] : [];
+                if (result) {
+                    folderResults = [result];
+                }
+            }
+
+            const failedCount = this.selection.items.filter(item => !item.isCompleted).length;
+            const shouldShowBatchResults = uploadKind === 'folder' || isMultiFileBatch;
+
+            if (failedCount > 0) {
+                this.shouldOfferResume = true;
+                if (shouldShowBatchResults) {
+                    this.showBatchUploadResults(folderResults);
+                }
+
+                const completedCount = totalFiles - failedCount;
+                const failureMessage = completedCount > 0
+                    ? `已完成 ${completedCount}/${totalFiles} 個項目，另有 ${failedCount} 個失敗。重新按上傳可續傳`
+                    : `${failedCount} 個項目皆失敗。重新按上傳可續傳`;
+                this.setStatus(failureMessage, "red");
+                return;
             }
 
             this.setProgress(100, true);
@@ -1103,12 +1192,11 @@ new class {
                 ? `✅ 資料夾處理完成：${this.selection.label}`
                 : totalFiles === 1
                     ? `✅ 成功上傳：${this.selection.items[0].displayPath}`
-                    : `✅ 成功上傳 ${totalFiles} 個檔案`;
-            if (uploadKind === 'folder') {
-                this.resetUploadForm();
-                this.showFolderUploadResults(folderResults);
-            } else {
-                this.resetUploadForm();
+                    : `✅ 成功處理 ${totalFiles} 個檔案`;
+
+            this.resetUploadForm();
+            if (shouldShowBatchResults) {
+                this.showBatchUploadResults(folderResults);
             }
             this.setStatus(successMessage, "green");
         } catch (err) {
