@@ -16,6 +16,7 @@
          data-validate-url="@Url.Action("ValidatePermission", "Upload")"
          data-init-url="@Url.Action("InitializeUpload", "Upload")"
          data-upload-chunk-url="@Url.Action("UploadChunk", "Upload")"
+         data-hash-worker-url="@Url.Content("~/Scripts/Upload/hashWorker.js")"
          data-complete-url="@Url.Action("CompleteUpload", "Upload")"
          data-create-folder-url="@Url.Action("CreateFolder", "Upload")"
          data-clear-session-url="@Url.Action("ClearValidatedUploadSession", "Upload")"
@@ -90,6 +91,6 @@
         <p id="status"></p>
     </div>
 
-    <script src="~/Scripts/Upload/script.js" charset="utf-8"></script>
+    <script src="~/Scripts/Upload/script.js?v=2" charset="utf-8"></script>
 </body>
 </html>

@@ -47,19 +47,13 @@ namespace SimpleIISUpload.Controllers
             public UploadPermission Permission { get; set; }
         }
 
-        private sealed class UploadSessionState
+        // Hash concurrently, then commit a range and its resume metadata together.
+        // A fixed set of locks avoids retaining a lock for every past upload.
+        private static readonly object[] UploadLocks = Enumerable.Range(0, 256).Select(_ => new object()).ToArray();
+
+        private static object GetUploadLock(string uploadId)
         {
-            public string UploadId { get; set; }
-            public string UploadKind { get; set; }
-            public string OriginalFileName { get; set; }
-            public string RelativePath { get; set; }
-            public string StoredRelativePath { get; set; }
-            public string StoredFileName { get; set; }
-            public string Mode { get; set; }
-            public long FileSize { get; set; }
-            public int ChunkSize { get; set; }
-            public long UploadedBytes { get; set; }
-            public DateTime LastUpdatedUtc { get; set; }
+            return UploadLocks[(uint)StringComparer.OrdinalIgnoreCase.GetHashCode(uploadId) % UploadLocks.Length];
         }
 
         [HttpGet]
@@ -92,7 +86,7 @@ namespace SimpleIISUpload.Controllers
 
             int validatedParallelThreads;
             string threadValidationMessage;
-            if (!TryValidateParallelThreads(parallelThreads, selectionKind, out validatedParallelThreads, out threadValidationMessage))
+            if (!TryValidateParallelThreads(parallelThreads, out validatedParallelThreads, out threadValidationMessage))
             {
                 ClearUploadValidation();
                 SetResponseStatus((int)HttpStatusCode.BadRequest);
@@ -160,84 +154,75 @@ namespace SimpleIISUpload.Controllers
 
             CleanupExpiredUploadSessions();
 
-            string normalizedUploadKind = GetUploadKindValue(selectionKind);
-            UploadSessionState state = LoadUploadSessionState(normalizedUploadId);
-            if (state != null)
+            lock (GetUploadLock(normalizedUploadId))
             {
-                string stateUploadKind = GetStateUploadKind(state);
-                string stateRelativePath = GetStateRelativePath(state);
-                if (!string.Equals(state.OriginalFileName, safeFileName, StringComparison.Ordinal)
-                    || state.FileSize != fileSize
-                    || !string.Equals(state.Mode, mode, StringComparison.Ordinal)
-                    || !string.Equals(stateUploadKind, normalizedUploadKind, StringComparison.Ordinal)
-                    || !string.Equals(stateRelativePath, normalizedRelativePath, StringComparison.Ordinal))
+                string normalizedUploadKind = GetUploadKindValue(selectionKind);
+                UploadSessionState state = LoadUploadSessionState(normalizedUploadId);
+                // Old append-only sessions have no evidence that any range was verified.
+                if (state != null && (state.ChunkHashes == null || state.ChunkSize <= 0
+                    || state.OriginalFileName != safeFileName || state.FileSize != fileSize
+                    || state.Mode != mode || GetStateUploadKind(state) != normalizedUploadKind
+                    || GetStateRelativePath(state) != normalizedRelativePath))
                 {
                     DeleteUploadSession(normalizedUploadId);
                     state = null;
                 }
+
+                string tempPath = GetUploadTempFilePath(normalizedUploadId);
+                if (state == null)
+                {
+                    string storedRelativePath;
+                    if (!TryResolveTargetRelativePath(GetUploadFolderPath(), normalizedRelativePath, mode, out storedRelativePath, out errorMessage))
+                    {
+                        return JsonError((int)HttpStatusCode.Conflict, errorMessage);
+                    }
+
+                    System.IO.File.Delete(tempPath);
+                    state = new UploadSessionState
+                    {
+                        UploadId = normalizedUploadId,
+                        UploadKind = normalizedUploadKind,
+                        OriginalFileName = safeFileName,
+                        RelativePath = normalizedRelativePath,
+                        StoredRelativePath = storedRelativePath,
+                        StoredFileName = Path.GetFileName(storedRelativePath),
+                        Mode = mode,
+                        FileSize = fileSize,
+                        ChunkSize = GetConfiguredChunkSizeBytes(),
+                        ChunkHashes = new Dictionary<int, string>()
+                    };
+                }
                 else
                 {
-                    state.UploadedBytes = GetUploadedBytes(state.UploadId, state.FileSize);
-                    state.UploadKind = normalizedUploadKind;
-                    state.RelativePath = normalizedRelativePath;
-                    state.StoredRelativePath = GetStateStoredRelativePath(state);
-                    state.StoredFileName = Path.GetFileName(state.StoredRelativePath);
-                    SaveUploadSessionState(state);
-                    return Json(new
-                    {
-                        uploadId = state.UploadId,
-                        fileName = state.StoredFileName,
-                        relativePath = state.StoredRelativePath,
-                        uploadedBytes = state.UploadedBytes,
-                        chunkSize = state.ChunkSize,
-                        maxFileSize = maxUploadFileBytes,
-                        isResuming = state.UploadedBytes > 0
-                    });
+                    state.CheckStoredChunks(tempPath);
                 }
+
+                // Late requests from an earlier attempt must not modify a resumed upload.
+                state.UploadToken = Guid.NewGuid().ToString("N");
+                SaveUploadSessionState(state);
+                long uploadedBytes = state.UploadedBytes;
+                return Content(JsonConvert.SerializeObject(new
+                {
+                    uploadId = state.UploadId,
+                    uploadToken = state.UploadToken,
+                    fileName = state.StoredFileName,
+                    relativePath = state.StoredRelativePath,
+                    uploadedBytes,
+                    chunkSize = state.ChunkSize,
+                    chunkHashes = state.ChunkHashes,
+                    maxFileSize = maxUploadFileBytes,
+                    isResuming = uploadedBytes > 0
+                }), "application/json");
             }
-
-            string storedRelativePath;
-            if (!TryResolveTargetRelativePath(GetUploadFolderPath(), normalizedRelativePath, mode, out storedRelativePath, out errorMessage))
-            {
-                return JsonError((int)HttpStatusCode.Conflict, errorMessage);
-            }
-
-            state = new UploadSessionState
-            {
-                UploadId = normalizedUploadId,
-                UploadKind = normalizedUploadKind,
-                OriginalFileName = safeFileName,
-                RelativePath = normalizedRelativePath,
-                StoredRelativePath = storedRelativePath,
-                StoredFileName = Path.GetFileName(storedRelativePath),
-                Mode = mode,
-                FileSize = fileSize,
-                ChunkSize = GetConfiguredChunkSizeBytes(),
-                UploadedBytes = 0,
-                LastUpdatedUtc = DateTime.UtcNow
-            };
-
-            SaveUploadSessionState(state);
-
-            return Json(new
-            {
-                uploadId = state.UploadId,
-                fileName = state.StoredFileName,
-                relativePath = state.StoredRelativePath,
-                uploadedBytes = state.UploadedBytes,
-                chunkSize = state.ChunkSize,
-                maxFileSize = maxUploadFileBytes,
-                isResuming = false
-            });
         }
 
         [HttpPost]
-        public ActionResult UploadChunk(string uploadId, int chunkIndex, int totalChunks, long chunkStart, string pwd, string mode, string uploadKind, HttpPostedFileBase chunk)
+        public ActionResult UploadChunk(string uploadId, string uploadToken, int chunkIndex, int totalChunks, long chunkStart,
+            string chunkHash, string pwd, string mode, string uploadKind, HttpPostedFileBase chunk)
         {
             UploadRequestThrottleResult throttle = UploadRequestThrottle.GetThrottleResult(Request);
             if (throttle.IsThrottled)
             {
-                ClearUploadValidation();
                 return JsonError(throttle.StatusCode, throttle.Message);
             }
 
@@ -249,13 +234,11 @@ namespace SimpleIISUpload.Controllers
 
             if (!IsSupportedMode(mode))
             {
-                ClearUploadValidation();
                 return JsonError((int)HttpStatusCode.BadRequest, "❌ 上傳模式錯誤");
             }
 
             if (!HasValidatedUploadSession(pwd, mode, selectionKind))
             {
-                ClearUploadValidation();
                 throttle = UploadRequestThrottle.BlockAbnormalUpload(Request, "UploadChunkWithoutValidatedSession");
                 return JsonError(throttle.StatusCode, throttle.Message);
             }
@@ -266,72 +249,73 @@ namespace SimpleIISUpload.Controllers
                 return JsonError((int)HttpStatusCode.BadRequest, "❌ 上傳識別碼錯誤");
             }
 
-            if (chunk == null || chunk.ContentLength == 0)
+            object uploadLock = GetUploadLock(normalizedUploadId);
+            int expectedLength;
+            lock (uploadLock)
             {
-                return JsonError((int)HttpStatusCode.BadRequest, "❌ 缺少分段資料");
+                UploadSessionState state = LoadUploadSessionState(normalizedUploadId);
+                if (state == null)
+                {
+                    return JsonError((int)HttpStatusCode.NotFound, "❌ 找不到續傳資訊，請重新開始上傳");
+                }
+
+                if (!MatchesUpload(state, uploadToken, mode, selectionKind))
+                {
+                    return JsonError((int)HttpStatusCode.Conflict, "❌ 上傳資訊與續傳資訊不一致");
+                }
+
+                if (chunkIndex < 0 || chunkIndex >= totalChunks || totalChunks != state.ChunkCount
+                    || chunkStart != (long)chunkIndex * state.ChunkSize)
+                {
+                    return JsonError((int)HttpStatusCode.BadRequest, "❌ 分段資訊錯誤");
+                }
+
+                expectedLength = state.GetChunkLength(chunkIndex);
             }
 
-            if (chunkIndex < 0 || totalChunks <= 0 || chunkStart < 0)
+            // ASP.NET buffers multipart uploads. Discard invalid input before touching a
+            // verified range, then rewind the same stream for the write.
+            if (chunk == null || chunk.ContentLength != expectedLength || string.IsNullOrEmpty(chunkHash)
+                || UploadSessionState.ComputeChunkHash(chunk.InputStream, expectedLength, new byte[81920]) != chunkHash)
             {
-                return JsonError((int)HttpStatusCode.BadRequest, "❌ 分段資訊錯誤");
+                return JsonError(422, "分段上傳失敗");
             }
 
-            UploadSessionState state = LoadUploadSessionState(normalizedUploadId);
-            if (state == null)
+            lock (uploadLock)
             {
-                return JsonError((int)HttpStatusCode.NotFound, "❌ 找不到續傳資訊，請重新開始上傳");
-            }
+                UploadSessionState state = LoadUploadSessionState(normalizedUploadId);
+                if (!MatchesUpload(state, uploadToken, mode, selectionKind))
+                {
+                    return JsonError((int)HttpStatusCode.Conflict, "❌ 上傳資訊與續傳資訊不一致");
+                }
 
-            if (!string.Equals(state.Mode, mode, StringComparison.Ordinal)
-                || !string.Equals(GetStateUploadKind(state), GetUploadKindValue(selectionKind), StringComparison.Ordinal))
-            {
-                return JsonError((int)HttpStatusCode.Conflict, "❌ 上傳資訊與續傳資訊不一致");
-            }
+                if (!state.StoreVerifiedChunk(GetUploadTempFilePath(normalizedUploadId), chunkIndex, chunkHash, chunk.InputStream))
+                {
+                    return JsonError((int)HttpStatusCode.Conflict, "❌ 上傳進度不同步，請重新續傳");
+                }
 
-            long currentLength = GetUploadedBytes(state.UploadId, state.FileSize);
-            if (chunkStart < currentLength)
-            {
+                SaveUploadSessionState(state);
+                long uploadedBytes = state.UploadedBytes;
                 return Json(new
                 {
-                    uploadedBytes = currentLength,
+                    chunkIndex,
+                    chunkHash,
+                    uploadedBytes,
                     message = "OK",
-                    isCompleted = currentLength >= state.FileSize
+                    isCompleted = uploadedBytes == state.FileSize
                 });
             }
+        }
 
-            if (chunkStart > currentLength)
-            {
-                return JsonError((int)HttpStatusCode.Conflict, "❌ 上傳進度不同步，請重新續傳");
-            }
-
-            string tempFilePath = GetUploadTempFilePath(state.UploadId);
-            Directory.CreateDirectory(Path.GetDirectoryName(tempFilePath));
-
-            using (FileStream stream = new FileStream(tempFilePath, FileMode.Append, FileAccess.Write, FileShare.None))
-            {
-                chunk.InputStream.CopyTo(stream);
-            }
-
-            currentLength = GetUploadedBytes(state.UploadId, state.FileSize);
-            if (currentLength > state.FileSize)
-            {
-                DeleteUploadSession(state.UploadId);
-                return JsonError((int)HttpStatusCode.BadRequest, "❌ 上傳內容超出檔案大小，請重新開始");
-            }
-
-            state.UploadedBytes = currentLength;
-            SaveUploadSessionState(state);
-
-            return Json(new
-            {
-                uploadedBytes = state.UploadedBytes,
-                message = "OK",
-                isCompleted = state.UploadedBytes >= state.FileSize
-            });
+        private bool MatchesUpload(UploadSessionState state, string uploadToken, string mode, UploadSelectionKind selectionKind)
+        {
+            return state != null && state.ChunkHashes != null && !string.IsNullOrEmpty(uploadToken)
+                && state.UploadToken == uploadToken && state.Mode == mode
+                && GetStateUploadKind(state) == GetUploadKindValue(selectionKind);
         }
 
         [HttpPost]
-        public ActionResult CompleteUpload(string uploadId, string pwd, string mode, string uploadKind)
+        public ActionResult CompleteUpload(string uploadId, string uploadToken, string pwd, string mode, string uploadKind)
         {
             UploadSelectionKind selectionKind;
             if (!TryParseUploadKind(uploadKind, out selectionKind))
@@ -358,14 +342,21 @@ namespace SimpleIISUpload.Controllers
                 return JsonError((int)HttpStatusCode.BadRequest, "❌ 上傳識別碼錯誤");
             }
 
+            lock (GetUploadLock(normalizedUploadId))
+            {
+                return CompleteVerifiedUpload(normalizedUploadId, uploadToken, mode, selectionKind);
+            }
+        }
+
+        private ActionResult CompleteVerifiedUpload(string normalizedUploadId, string uploadToken, string mode, UploadSelectionKind selectionKind)
+        {
             UploadSessionState state = LoadUploadSessionState(normalizedUploadId);
             if (state == null)
             {
                 return JsonError((int)HttpStatusCode.NotFound, "❌ 找不到續傳資訊，請重新開始上傳");
             }
 
-            if (!string.Equals(state.Mode, mode, StringComparison.Ordinal)
-                || !string.Equals(GetStateUploadKind(state), GetUploadKindValue(selectionKind), StringComparison.Ordinal))
+            if (!MatchesUpload(state, uploadToken, mode, selectionKind))
             {
                 return JsonError((int)HttpStatusCode.Conflict, "❌ 上傳資訊與續傳資訊不一致");
             }
@@ -377,11 +368,9 @@ namespace SimpleIISUpload.Controllers
                 return JsonError((int)HttpStatusCode.NotFound, "❌ 找不到上傳暫存檔");
             }
 
-            long uploadedBytes = GetUploadedBytes(state.UploadId, state.FileSize);
-            if (uploadedBytes != state.FileSize)
+            if (state.ChunkHashes.Count != state.ChunkCount || state.UploadedBytes != state.FileSize
+                || (state.FileSize > 0 && new FileInfo(tempFilePath).Length != state.FileSize))
             {
-                state.UploadedBytes = uploadedBytes;
-                SaveUploadSessionState(state);
                 return JsonError((int)HttpStatusCode.Conflict, "❌ 檔案尚未完整上傳，請繼續續傳");
             }
 
@@ -700,15 +689,10 @@ namespace SimpleIISUpload.Controllers
             return mode != "overwrite" || permission == UploadPermission.Overwrite;
         }
 
-        private bool TryValidateParallelThreads(int? parallelThreads, UploadSelectionKind uploadKind, out int validatedParallelThreads, out string errorMessage)
+        private bool TryValidateParallelThreads(int? parallelThreads, out int validatedParallelThreads, out string errorMessage)
         {
             validatedParallelThreads = 1;
             errorMessage = null;
-
-            if (uploadKind != UploadSelectionKind.Folder)
-            {
-                return true;
-            }
 
             int allowedMaxUploadThreads = GetConfiguredAllowedMaxUploadThreads();
             int requestedParallelThreads = parallelThreads ?? GetConfiguredDefaultMaxUploadThreads();
@@ -816,9 +800,10 @@ namespace SimpleIISUpload.Controllers
 
             try
             {
-                return JsonConvert.DeserializeObject<UploadSessionState>(System.IO.File.ReadAllText(stateFilePath));
+                var state = JsonConvert.DeserializeObject<UploadSessionState>(System.IO.File.ReadAllText(stateFilePath));
+                return state != null && state.UploadId == uploadId ? state : null;
             }
-            catch
+            catch (JsonException)
             {
                 DeleteUploadSession(uploadId);
                 return null;
@@ -829,23 +814,6 @@ namespace SimpleIISUpload.Controllers
         {
             state.LastUpdatedUtc = DateTime.UtcNow;
             System.IO.File.WriteAllText(GetUploadStateFilePath(state.UploadId), JsonConvert.SerializeObject(state));
-        }
-
-        private long GetUploadedBytes(string uploadId, long fileSize)
-        {
-            if (fileSize <= 0)
-            {
-                return 0;
-            }
-
-            string tempFilePath = GetUploadTempFilePath(uploadId);
-            if (!System.IO.File.Exists(tempFilePath))
-            {
-                return 0;
-            }
-
-            long length = new FileInfo(tempFilePath).Length;
-            return Math.Max(0, Math.Min(length, fileSize));
         }
 
         private void DeleteUploadSession(string uploadId)
@@ -874,10 +842,12 @@ namespace SimpleIISUpload.Controllers
                     continue;
                 }
 
-                DateTime lastWriteUtc = System.IO.File.GetLastWriteTimeUtc(stateFilePath);
-                if (DateTime.UtcNow - lastWriteUtc > UploadSessionRetention)
+                lock (GetUploadLock(uploadId))
                 {
-                    DeleteUploadSession(uploadId);
+                    if (DateTime.UtcNow - System.IO.File.GetLastWriteTimeUtc(stateFilePath) > UploadSessionRetention)
+                    {
+                        DeleteUploadSession(uploadId);
+                    }
                 }
             }
 
@@ -889,11 +859,12 @@ namespace SimpleIISUpload.Controllers
                     continue;
                 }
 
-                string stateFilePath = GetUploadStateFilePath(uploadId);
-                DateTime lastWriteUtc = System.IO.File.GetLastWriteTimeUtc(tempFilePath);
-                if (!System.IO.File.Exists(stateFilePath) || DateTime.UtcNow - lastWriteUtc > UploadSessionRetention)
+                lock (GetUploadLock(uploadId))
                 {
-                    DeleteUploadSession(uploadId);
+                    if (!System.IO.File.Exists(GetUploadStateFilePath(uploadId)))
+                    {
+                        System.IO.File.Delete(tempFilePath);
+                    }
                 }
             }
         }

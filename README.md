@@ -139,11 +139,20 @@ Rename-Item -Path "app_offline.htm" -NewName "app_offline.htm.example"
 | `UploadPath` | 檔案上傳的儲存路徑 | `~\Upload` |
 | `MaxUploadFileBytes` | 單一檔案大小上限（位元組） | `8589934592` (8GB) |
 | `UploadChunkSizeBytes` | 分塊上傳的區塊大小 | `8388608` (8MB) |
+| `DefaultMaxUploadThreads` | 單一大檔、多檔與資料夾共用的預設並行數 | `8` |
+| `AllowedMaxUploadThreads` | 頁面可設定的最大並行數 | `16` |
 | `AllowedClientIps` | IP白名單，以「;」分隔 | `::1;127.0.0.1` |
 | `OverwritePasswords` | 允許覆寫的密碼 | 空值 |
 | `LimitedPasswords` | 禁止覆寫的密碼 | 空值 |
 | `FolderOverwritePasswords` | 資料夾上傳覆寫權限密碼 | 空值 |
 | `FolderLimitedPasswords` | 資料夾上傳限制權限密碼 | 空值 |
+
+### 分塊驗證與續傳
+
+- 單一檔案超過一個區塊時，瀏覽器會並行上傳各區塊。可在「批次多線程設定」調整整批上傳共用的並行數，設為 1 即依序上傳。
+- 瀏覽器與伺服器逐塊比對 SHA-256 和長度。驗證失敗的資料會直接丟棄，只在背景重傳該區塊，每塊最多嘗試 3 次。全部區塊通過驗證後才會產生完成檔。
+- 續傳時會重新核對暫存內容和所選檔案，只補傳缺失或不同的區塊。舊版沒有驗證紀錄的暫存檔會從頭上傳。
+- 請一起部署新版前端與後端。內網 HTTP 環境若無法使用 Web Crypto，會由本機 Web Worker 執行隨附的 js-sha256，無需連外。
 
 ### IIS設定注意事項
 

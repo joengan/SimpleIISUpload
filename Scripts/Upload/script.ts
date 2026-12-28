@@ -2,6 +2,8 @@ type ConflictMode = "prohibit" | "overwrite" | "auto";
 type UploadKind = "file" | "folder";
 type UploadSession = {
     uploadId: string;
+    uploadToken: string;
+    chunkHashes: Record<number, string>;
     fileName: string;
     relativePath: string;
     uploadedBytes: number;
@@ -9,7 +11,7 @@ type UploadSession = {
     maxFileSize: number;
     isResuming: boolean;
 };
-type ChunkUploadResult = { uploadedBytes: number; message: string; isCompleted: boolean; };
+type ChunkUploadResult = { chunkIndex: number; chunkHash: string; };
 type CompleteUploadResult = { message: string; action: string; relativePath: string; originalRelativePath: string; };
 type CreateFolderResult = { message: string; action: string; relativePath: string; };
 type ErrorResponse = { message?: string; };
@@ -45,6 +47,60 @@ type DirectoryPickerWindow = Window & {
     showDirectoryPicker?: () => Promise<any>;
 };
 
+// One limit for the whole batch, including reads and hashing. A batch of N files
+// must not allocate N times the requested number of chunk buffers.
+class ChunkUploadPool {
+    private active = 0;
+    private readonly waiting: Array<() => void> = [];
+    private readonly idleWorkers: Worker[] = [];
+
+    constructor(readonly limit: number, private readonly workerUrl: string) { }
+
+    async acquire() {
+        if (this.active < this.limit) {
+            this.active++;
+            return;
+        }
+
+        await new Promise<void>(resolve => this.waiting.push(resolve));
+    }
+
+    release() {
+        const next = this.waiting.shift();
+        if (next) {
+            next();
+        } else {
+            this.active--;
+        }
+    }
+
+    async hash(chunk: Blob) {
+        const bytes = await chunk.arrayBuffer();
+        if (window.crypto?.subtle) {
+            const hash = await window.crypto.subtle.digest('SHA-256', bytes);
+            return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
+        }
+
+        const worker = this.idleWorkers.pop() || new Worker(this.workerUrl);
+        return new Promise<string>((resolve, reject) => {
+            worker.onmessage = (event: MessageEvent<string>) => {
+                this.idleWorkers.push(worker);
+                resolve(event.data);
+            };
+            worker.onerror = () => {
+                worker.terminate();
+                reject(new Error("分段上傳失敗"));
+            };
+            worker.postMessage(bytes, [bytes]);
+        });
+    }
+
+    dispose() {
+        this.idleWorkers.forEach(worker => worker.terminate());
+        this.idleWorkers.length = 0;
+    }
+}
+
 new class {
     private selection: UploadSelection | null = null;
     private isUploading = false;
@@ -56,6 +112,7 @@ new class {
     private readonly validatePermissionLockoutMs = 60 * 1000;
     private readonly chunkRetryCount = 3;
     private readonly chunkRetryDelayMs = 1000;
+    private chunkPool!: ChunkUploadPool;
     private uploadCard = document.getElementById('uploadCard') as HTMLDivElement;
     private validateUrl = (this.uploadCard.dataset.validateUrl || "ValidatePermission");
     private initializeUrl = (this.uploadCard.dataset.initUrl || "InitializeUpload");
@@ -741,9 +798,10 @@ new class {
         return await this.readJsonResponse<UploadSession>(response);
     }
 
-    private async completeUpload(uploadId: string, pwd: string, mode: ConflictMode, uploadKind: UploadKind) {
+    private async completeUpload(session: UploadSession, pwd: string, mode: ConflictMode, uploadKind: UploadKind) {
         const formData = new FormData();
-        formData.append("uploadId", uploadId);
+        formData.append("uploadId", session.uploadId);
+        formData.append("uploadToken", session.uploadToken);
         formData.append("pwd", pwd);
         formData.append("mode", mode);
         formData.append("uploadKind", uploadKind);
@@ -845,12 +903,13 @@ new class {
             xhr.open('POST', this.uploadChunkUrl, true);
             xhr.withCredentials = true;
 
+            const chunkBytes = (formData.get("chunk") as Blob).size;
             xhr.upload.addEventListener('progress', (e) => {
                 if (!e.lengthComputable || e.total <= 0) {
                     return;
                 }
 
-                onProgress(e.loaded);
+                onProgress(Math.floor(chunkBytes * (e.loaded / e.total)));
             });
 
             xhr.onload = () => {
@@ -862,6 +921,11 @@ new class {
 
                 if (!result) {
                     reject(this.createRequestError("伺服器回應格式錯誤", xhr.status));
+                    return;
+                }
+
+                if (String(result.chunkIndex) !== formData.get("chunkIndex") || result.chunkHash !== formData.get("chunkHash")) {
+                    reject(this.createRequestError("分段上傳失敗", 422));
                     return;
                 }
 
@@ -885,6 +949,12 @@ new class {
                 return await this.uploadChunk(createFormData(), onProgress);
             } catch (error) {
                 const requestError = error as RequestError;
+                // A rejected chunk is never committed. Resend just this slice silently.
+                if (requestError.statusCode === 422 && attempt < this.chunkRetryCount - 1) {
+                    attempt++;
+                    continue;
+                }
+
                 const shouldRetry = attempt < this.chunkRetryCount - 1 && this.isRetryableChunkError(requestError);
                 if (!shouldRetry) {
                     throw requestError;
@@ -911,39 +981,75 @@ new class {
         }
 
         const file = item.file;
-        const totalBytes = file.size;
-        const totalChunks = Math.max(1, Math.ceil(totalBytes / session.chunkSize));
-        let uploadedBytes = Math.max(0, Math.min(session.uploadedBytes, totalBytes));
+        const totalChunks = Math.ceil(file.size / session.chunkSize);
+        let nextIndex = 0;
+        let firstError: RequestError | null = null;
 
-        item.uploadedBytes = uploadedBytes;
-        item.progressBytes = uploadedBytes;
-        this.updateBatchProgress(items, totalBatchBytes, item.displayPath, fileIndex, totalFiles);
+        const sendChunk = async (chunkIndex: number) => {
+            const chunkStart = chunkIndex * session.chunkSize;
+            const chunk = file.slice(chunkStart, chunkStart + session.chunkSize);
+            const chunkHash = await this.chunkPool.hash(chunk);
+            const previousHash = session.chunkHashes[chunkIndex];
+            if (previousHash === chunkHash || firstError) {
+                return;
+            }
 
-        while (uploadedBytes < totalBytes) {
-            const chunkStart = uploadedBytes;
-            const chunkIndex = Math.floor(chunkStart / session.chunkSize);
-            const chunkEnd = Math.min(chunkStart + session.chunkSize, totalBytes);
+            // A resumed file may have the same name, size and timestamp but different bytes.
+            if (previousHash) {
+                item.uploadedBytes -= chunk.size;
+                item.progressBytes -= chunk.size;
+            }
 
-            const result = await this.uploadChunkWithRetry(() => {
+            let reported = 0;
+            const report = (loadedBytes: number) => {
+                // A retry must not add the same bytes twice.
+                const loaded = Math.max(reported, Math.min(chunk.size, loadedBytes));
+                item.progressBytes += loaded - reported;
+                reported = loaded;
+                this.updateBatchProgress(items, totalBatchBytes, item.displayPath, fileIndex, totalFiles);
+            };
+
+            await this.uploadChunkWithRetry(() => {
                 const formData = new FormData();
                 formData.append("uploadId", session.uploadId);
+                formData.append("uploadToken", session.uploadToken);
                 formData.append("chunkIndex", `${chunkIndex}`);
                 formData.append("totalChunks", `${totalChunks}`);
                 formData.append("chunkStart", `${chunkStart}`);
+                formData.append("chunkHash", chunkHash);
                 formData.append("pwd", pwd);
                 formData.append("mode", mode);
                 formData.append("uploadKind", uploadKind);
-                formData.append("chunk", file.slice(chunkStart, chunkEnd), file.name);
+                formData.append("chunk", chunk, file.name);
                 return formData;
-            }, (loadedBytes) => {
-                item.progressBytes = Math.max(item.uploadedBytes, Math.min(chunkStart + loadedBytes, totalBytes));
-                this.updateBatchProgress(items, totalBatchBytes, item.displayPath, fileIndex, totalFiles);
-            }, item.displayPath);
+            }, report, item.displayPath);
 
-            uploadedBytes = Math.max(uploadedBytes, result.uploadedBytes);
-            item.uploadedBytes = uploadedBytes;
-            item.progressBytes = uploadedBytes;
-            this.updateBatchProgress(items, totalBatchBytes, item.displayPath, fileIndex, totalFiles);
+            item.uploadedBytes += chunk.size;
+            report(chunk.size);
+        };
+
+        const worker = async () => {
+            while (!firstError && nextIndex < totalChunks) {
+                const index = nextIndex++;
+                await this.chunkPool.acquire();
+                try {
+                    if (!firstError) {
+                        await sendChunk(index);
+                    }
+                } catch (error) {
+                    firstError ??= error as RequestError;
+                } finally {
+                    this.chunkPool.release();
+                }
+            }
+        };
+
+        // Drain active requests before completing the file or clearing the validated session.
+        const workerCount = Math.min(totalChunks, this.chunkPool.limit);
+        await Promise.all(Array.from({ length: workerCount }, worker));
+        if (firstError) {
+            item.progressBytes = item.uploadedBytes;
+            throw firstError;
         }
     }
 
@@ -1006,7 +1112,7 @@ new class {
             this.updateBatchProgress(items, totalBytes, item.displayPath, itemIndex + 1, totalFiles, session.isResuming && session.uploadedBytes > 0 ? "續傳中" : "準備上傳");
 
             await this.uploadFileByChunks(item, session, pwd, mode, uploadKind, items, totalBytes, itemIndex + 1, totalFiles);
-            const completeResult = await this.completeUpload(session.uploadId, pwd, mode, uploadKind);
+            const completeResult = await this.completeUpload(session, pwd, mode, uploadKind);
             this.markItemCompleted(item);
             this.updateBatchProgress(items, totalBytes, item.displayPath, itemIndex + 1, totalFiles, "已完成");
             return this.createCompletedFileResult(item, completeResult);
@@ -1135,7 +1241,8 @@ new class {
         const totalFiles = this.selection.items.length;
         const totalBytes = this.getTotalBytes(this.selection.items);
         const isMultiFileBatch = uploadKind === 'file' && totalFiles > 1;
-        const parallelThreads = uploadKind === 'folder' || isMultiFileBatch ? this.getFolderParallelThreads() : 1;
+        const parallelThreads = this.getFolderParallelThreads();
+        this.chunkPool = new ChunkUploadPool(parallelThreads, this.uploadCard.dataset.hashWorkerUrl!);
         let folderResults: FolderUploadResult[] = [];
         let hasValidatedSession = false;
 
@@ -1204,6 +1311,7 @@ new class {
             const message = err instanceof Error ? err.message : "上傳失敗";
             this.setStatus(`${message}。重新按上傳可續傳`, "red");
         } finally {
+            this.chunkPool.dispose();
             if (hasValidatedSession) {
                 try {
                     await this.clearValidatedUploadSession();

@@ -136,6 +136,7 @@
     <Compile Include="App_Start\FilterConfig.cs" />
     <Compile Include="App_Start\RouteConfig.cs" />
     <Compile Include="Controllers\Upload\UploadController.cs" />
+    <Compile Include="Controllers\Upload\UploadSessionState.cs" />
     <Compile Include="Filters\UploadRequestThrottle.cs" />
     <Compile Include="Filters\ValidatePermissionThrottleAttribute.cs" />
     <Compile Include="Global.asax.cs">
@@ -154,6 +155,9 @@
     <Content Include="favicon.ico" />
     <Content Include="Global.asax" />
     <Content Include="Scripts\Upload\script.js" />
+    <Content Include="Scripts\Upload\hashWorker.js" />
+    <Content Include="Scripts\vendor\js-sha256\sha256.min.js" />
+    <Content Include="Scripts\vendor\js-sha256\LICENSE.txt" />
     <Content Include="Web.config" />
     <Content Include="Web.Debug.config">
       <DependentUpon>Web.config</DependentUpon>
@@ -182,6 +186,7 @@
       <DependentUpon>compilerconfig.json</DependentUpon>
     </None>
     <None Include="packages.config" />
+    <None Include="Tests\ChunkUpload.ps1" />
     <Content Include="Views\Upload\Index.cshtml" />
     <Content Include="tsconfig.json" />
     <Content Include="Views\Shared\AccessDenied.cshtml" />
@@ -192,6 +197,7 @@
   </ItemGroup>
   <ItemGroup>
     <TypeScriptCompile Include="Scripts\Upload\script.ts" />
+    <TypeScriptCompile Include="Scripts\Upload\hashWorker.ts" />
   </ItemGroup>
   <PropertyGroup>
     <VisualStudioVersion Condition="'$(VisualStudioVersion)' == ''">10.0</VisualStudioVersion>

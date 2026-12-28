@@ -367,3 +367,4 @@ FodyWeavers.xsd
 # TypeScript auto-generated outputs
 Scripts/**/*.js
 Scripts/**/*.js.map
+!Scripts/vendor/js-sha256/sha256.min.js
